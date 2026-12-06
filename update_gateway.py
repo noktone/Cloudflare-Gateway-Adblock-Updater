@@ -1,13 +1,13 @@
 # Safe replacement for Cloudflare Gateway Adblock Updater.
 # Original project: SeriousHoax (MIT). Retain repository LICENSE.
-import json, os, re, sys, time
+import json, os, re, sys, time, hashlib
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
 PREFIX = 'Noktone_Adblock_List_'
 POLICY = 'Noktone Adblock'
 MARK = 'Managed by Noktone Adblock v1'
-SOURCE = 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-mini-onlydomains.txt'
+SOURCE = 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt'
 DRY = os.getenv('DRY_RUN', 'true').lower() != 'false'
 
 def api(method, path, payload=None):
@@ -44,7 +44,7 @@ def main():
         raw = response.read(20_000_001)
     if len(raw)>20_000_000: raise RuntimeError('Source too large')
     domains = sorted({s.lower() for line in raw.decode('utf-8').splitlines() if (s:=line.strip()) and re.fullmatch(r'(?i)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',s) and len(s)<=253})
-    if not 1000 <= len(domains) <= 90000: raise RuntimeError(f'Unexpected source size: {len(domains)}; no changes made')
+    if not 1000 <= len(domains) <= 1000000: raise RuntimeError(f'Unexpected source size: {len(domains)}; no changes made')
     lists, rules = all_items('lists'), all_items('rules')
     owned = {}
     for row in lists:
@@ -55,6 +55,15 @@ def main():
             owned[name] = row
     policies = [r for r in rules if r['name']==POLICY]
     if len(policies)>1 or any(r.get('description')!=MARK for r in policies): raise RuntimeError('Policy ownership conflict')
+    source_count = len(domains)
+    capacity = min(90, 100 - (len(lists) - len(owned))) * 1000
+    if capacity <= 0:
+        raise RuntimeError('No available list capacity; no changes made')
+    # Prefer shorter (fewer labels) domains; use a stable hash for ties.
+    # This is a deterministic heuristic, not a measured popularity ranking.
+    if source_count > capacity:
+        domains = sorted(sorted(domains, key=lambda d: (d.count('.'), hashlib.sha256(d.encode()).digest()))[:capacity])
+    print(f'Source domains: {source_count}; capacity: {capacity}; selected: {len(domains)}; omitted: {source_count-len(domains)}')
     count = max((len(domains)+999)//1000, len(owned))
     if count>90 or len(lists)-len(owned)+count>100: raise RuntimeError('List capacity exceeded; no changes made')
     names = [PREFIX+f'{i:03d}' for i in range(1,count+1)]
