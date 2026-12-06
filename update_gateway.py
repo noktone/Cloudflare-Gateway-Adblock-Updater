@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 PREFIX = 'Noktone_Adblock_List_'
 POLICY = 'Noktone Adblock'
 MARK = 'Managed by Noktone Adblock v1'
-SOURCE = 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt'
+SOURCE = 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-mini-onlydomains.txt'
 DRY = os.getenv('DRY_RUN', 'true').lower() != 'false'
 
 def api(method, path, payload=None):
