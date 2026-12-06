@@ -3,6 +3,7 @@
 import json, os, re, sys, time, hashlib
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
+from urllib.error import HTTPError
 
 PREFIX = 'Noktone_Adblock_List_'
 POLICY = 'Noktone Adblock'
@@ -19,8 +20,13 @@ def api(method, path, payload=None):
                   headers={'Authorization': 'Bearer '+os.environ['CLOUDFLARE_API_TOKEN'], 'Content-Type':'application/json'}, method=method)
     if DRY and method != 'GET':
         raise RuntimeError('Dry run prohibits writes')
-    with urlopen(req, timeout=60) as response:
-        data = json.load(response)
+    try:
+        with urlopen(req, timeout=60) as response:
+            data = json.load(response)
+    except HTTPError as exc:
+        body = exc.read(8192).decode("utf-8", "replace")
+        body = body.replace(os.environ["CLOUDFLARE_API_TOKEN"], "[REDACTED]").replace(account, "[ACCOUNT]")
+        raise RuntimeError(f"{method} {path}: HTTP {exc.code}: {body}") from None
     if not data.get('success'):
         raise RuntimeError(f'Cloudflare API failed: {method} {path}')
     time.sleep(.3)
@@ -53,8 +59,14 @@ def main():
             if row.get('description') != MARK or row.get('type') != 'DOMAIN' or not re.fullmatch(re.escape(PREFIX)+r'\d{3}',name) or name in owned:
                 raise RuntimeError('List ownership conflict')
             owned[name] = row
-    policies = [r for r in rules if r['name']==POLICY]
-    if len(policies)>1 or any(r.get('description')!=MARK for r in policies): raise RuntimeError('Policy ownership conflict')
+    policies = {}
+    for r in rules:
+        if r['name'] == POLICY:
+            raise RuntimeError('Legacy policy exists; inspect before migration')
+        if r['name'].startswith(POLICY+' '):
+            if r.get('description') != MARK or r['name'] in policies:
+                raise RuntimeError('Policy ownership conflict')
+            policies[r['name']] = r
     source_count = len(domains)
     capacity = min(90, 100 - (len(lists) - len(owned))) * 1000
     if capacity <= 0:
@@ -78,6 +90,17 @@ def main():
         changed=not row or {x['value'] for x in old}!=set(chunk)
         plan.append((name,chunk,row,changed))
     print(f'Dry run: {DRY}; domains: {len(domains)}; existing account lists: {len(lists)}; managed lists planned: {count}; new: {count-len(owned)}; changed: {sum(p[3] for p in plan)}')
+    policy_names = [f'{POLICY} {i:02d}' for i in range(1, (count+9)//10+1)]
+    if not set(policies) <= set(policy_names): raise RuntimeError('Unexpected managed policy')
+    used = {r.get('precedence') for r in rules}
+    priorities = {}
+    next_priority = max([10000]+[v for v in used if isinstance(v,int)])+1
+    for name in policy_names:
+        if name in policies: priorities[name] = policies[name]['precedence']
+        else:
+            priorities[name] = next_priority
+            next_priority += 1
+    print(f'Policies planned: {len(policy_names)}; new: {len(policy_names)-len(policies)}', flush=True)
     if DRY: return
     ids=[]
     for name,chunk,row,changed in plan:
@@ -87,13 +110,15 @@ def main():
             if changed: api('PUT','lists/'+lid,payload)
         else: lid=api('POST','lists',payload)['result']['id']
         ids.append(lid)
-    payload={'name':POLICY,'description':MARK,'action':'block','enabled':True,'filters':['dns'],'precedence':10000,'traffic':' or '.join(f'any(dns.domains[*] in ${lid})' for lid in ids)}
-    if policies:
-        old=policies[0]
-        # Preserve manually disabled state and chosen precedence.
-        payload['enabled']=old['enabled']; payload['precedence']=old['precedence']
-        if any(old.get(k)!=v for k,v in payload.items()): api('PUT','rules/'+old['id'],payload)
-    else: api('POST','rules',payload)
+    for i, name in enumerate(policy_names):
+        group = ids[i*10:(i+1)*10]
+        payload={'name':name,'description':MARK,'action':'block','enabled':True,'filters':['dns'],'precedence':priorities[name],'traffic':' or '.join(f'any(dns.domains[*] in ${lid})' for lid in group)}
+        old=policies.get(name)
+        print(f'Processing policy {name}: {len(group)} lists', flush=True)
+        if old:
+            payload['enabled']=old['enabled']
+            if any(old.get(k)!=v for k,v in payload.items()): api('PUT','rules/'+old['id'],payload)
+        else: api('POST','rules',payload)
     print('Update completed')
 
 if __name__=='__main__':
